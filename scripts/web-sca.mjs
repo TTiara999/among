@@ -6,8 +6,8 @@
 //   ② 单遍 IO: 每文件只读一次, 全部规则共享缓存
 //   ③ 降噪: 跳过注释行/常量实参/大文件/压缩文件
 // 只读保证（零改动原则）: 只做 readdir/readFile/stat，绝不向目标目录写入任何文件
-import { readdirSync, readFileSync, statSync, existsSync } from "node:fs";
-import { join } from "node:path";
+import { readdirSync, readFileSync, statSync, existsSync, writeFileSync } from "node:fs";
+import { join, resolve } from "node:path";
 
 const ROOT = process.argv[2];
 if (!ROOT) { console.error("用法: node web-sca.mjs <项目目录>"); process.exit(1); }
@@ -174,3 +174,12 @@ console.log("\n## 探针");
 for (const p of ["/druid/index.html", "/actuator/env", "/swagger-ui/index.html", "/phpinfo.php", "/.env"])
   console.log(`curl -s -o /dev/null -w "${p}:%{http_code}\\n" ${HOST}${p}`);
 console.log("\n[说明] 文件内一跳污点≈Semgrep taint 的子集(无跨文件/控制流); 高置信命中仍需人工确认, 其余命中说明污点在别处起源。");
+
+// --json sink 台账（2026-11-19 P0：coverage-check 三态闭合 + file-weight sink override 消费；
+// 全量命中不截断——低权重文件的 sink 不许蒸发，smolagents agent_types.py:229 漏报回灌）
+const jsonIdx = process.argv.indexOf("--json");
+if (jsonIdx >= 0 && process.argv[jsonIdx + 1]) {
+  const out = resolve(process.argv[jsonIdx + 1]);
+  writeFileSync(out, JSON.stringify({ target: ROOT, generated: new Date().toISOString(), wired, review }, null, 2));
+  console.log(`[web-sca] 台账已写 ${out}（wired ${wired.length} + review ${review.length}，全量不截断）`);
+}

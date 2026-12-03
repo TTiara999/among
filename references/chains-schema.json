@@ -1,0 +1,129 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "among exploit chains v1",
+  "description": "跨根因联动链数据契约（references/impact-chain.md）。链不新增 root_key 名额，只作组合利用/风险放大说明。",
+  "type": "object",
+  "required": ["version", "assumptions", "chains"],
+  "properties": {
+    "version": {
+      "const": 1
+    },
+    "generated_at": {
+      "type": "string"
+    },
+    "assumptions": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "type": "string",
+        "pattern": "^[a-z]+:[a-z0-9*_-]+$"
+      },
+      "description": "初始能力假设，如 entry:unauth / entry:user / entry:admin"
+    },
+    "chains": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["id", "title", "status", "entry", "hops", "terminal_impact"],
+        "properties": {
+          "id": {
+            "type": "string",
+            "pattern": "^CH-[0-9]{2,}$"
+          },
+          "title": {
+            "type": "string",
+            "minLength": 4
+          },
+          "status": {
+            "type": "string",
+            "enum": ["planned", "confirmed", "blocked", "dismissed"]
+          },
+          "entry": {
+            "type": "string",
+            "description": "链起点能力，应与 assumptions 之一匹配"
+          },
+          "hops": {
+            "type": "array",
+            "minItems": 2,
+            "items": {
+              "type": "object",
+              "required": ["finding"],
+              "properties": {
+                "finding": {
+                  "type": "string",
+                  "pattern": "^F-[0-9]{2,}$"
+                },
+                "requires": {
+                  "type": "array",
+                  "items": {
+                    "type": "string"
+                  },
+                  "description": "缺省时取 finding.capability.requires"
+                },
+                "provides": {
+                  "type": "array",
+                  "items": {
+                    "type": "string"
+                  },
+                  "description": "缺省时取 finding.capability.provides"
+                },
+                "result": {
+                  "type": "string",
+                  "enum": ["success", "failed", "blocked", "not_attempted"]
+                },
+                "evidence": {
+                  "type": "string"
+                },
+                "log": {
+                  "type": "string"
+                },
+                "note": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "terminal_impact": {
+            "type": "string",
+            "enum": ["IM1", "IM2", "IM3", "IM4", "IM5"]
+          },
+          "impact_claim": {
+            "type": "string",
+            "description": "终点实害一句话，内容级描述"
+          },
+          "scope_change": {
+            "type": "boolean",
+            "description": "跨信任边界时为 true，CVSS 复核 S:C"
+          },
+          "cvss": {
+            "type": "object",
+            "properties": {
+              "vector": {
+                "type": "string"
+              },
+              "score": {
+                "type": "number",
+                "minimum": 0,
+                "maximum": 10
+              }
+            }
+          },
+          "run_log": {
+            "type": "string",
+            "description": "一镜到底会话 JSONL，confirmed 链必填"
+          },
+          "evidence": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "链级总览/终点证据路径"
+          },
+          "notes": {
+            "type": "string"
+          }
+        }
+      }
+    }
+  }
+}

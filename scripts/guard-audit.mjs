@@ -1,17 +1,19 @@
 #!/usr/bin/env node
 // 防护函数枚举审计器（通用，跨类别跨语言）—— 「枚举审计法」的落地工具
-// 用法: node guard-audit.mjs <目录> [--hot "kw1,kw2"] [--lang php,py,java,ts,js]
+// 用法: node guard-audit.mjs <目录> [--hot "kw1,kw2"] [--lang php,py,java,ts,js] [--json <输出路径>]
+// --json（2026-11-19 借鉴 strix coverage 台账 P1-5）: 守卫清单机器可读台账（audited 待登记）, coverage-check 消费
 // 原理: 任何"守卫函数"(wash/sanitize/filter/check/verify/is_local/escape/purify/defang...)
 //       的漏洞形态都是"枚举不全"(漏一种 IP 形态/属性/转义/协议)。本工具:
 //       ① 定位全项目守卫函数  ② 摘录其枚举集合(正则/数组/白名单)  ③ 找漏枚举的边角
 // 适用: 邮件 HTML 清洗 / 智能体输入过滤 / Web 参数校验 / 任何含 sanitizer 的项目
 // 只读保证（零改动原则）: 只做 readdir/readFile/stat，绝不向目标目录写入任何文件
-import { readdirSync, readFileSync, statSync } from "node:fs";
-import { join } from "node:path";
+import { readdirSync, readFileSync, statSync, writeFileSync, renameSync } from "node:fs";
+import { join, relative, resolve } from "node:path";
 
 const ROOT = process.argv[2];
-if (!ROOT) { console.error("用法: node guard-audit.mjs <目录> [--hot kw1,kw2] [--lang php,py,java,ts,js]"); process.exit(1); }
+if (!ROOT) { console.error("用法: node guard-audit.mjs <目录> [--hot kw1,kw2] [--lang php,py,java,ts,js] [--json <输出路径>]"); process.exit(1); }
 const arg = (n, d) => { const i = process.argv.indexOf(`--${n}`); return i >= 0 && process.argv[i + 1] ? process.argv[i + 1] : d; };
+const JSON_OUT = arg("json", null) ? resolve(arg("json", null)) : null;
 const HOT = (arg("hot", "url,scheme,header,redirect,ip,path,svg,css,entity") || "").split(",").map((s) => s.trim()).filter(Boolean);
 const LANGS = (arg("lang", "php,py,java,ts,js") || "").split(",");
 
@@ -39,7 +41,7 @@ function* walk(dir, depth = 0) {
     else yield p;
   }
 }
-const rel = (f) => f.replace(/\\/g, "/");
+const rel = (f) => relative(resolve(ROOT), resolve(f)).replace(/\\/g, "/");
 
 const guards = []; // {file, line, name, lang}
 for (const f of walk(ROOT)) {
@@ -83,14 +85,27 @@ for (const [file, gs] of sorted) {
 // hot 关键词：用户传入项目特定线索的二次定位（默认给通用集合）
 console.log("# HOT 关键词定位（--hot 可自定义；用于把已知高危面缩小到具体行）");
 const HOTRE = new RegExp(HOT.map((h) => h.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")).join("|"), "i");
-let hotHits = 0;
+const hotHits = [];
 for (const [file, gs] of sorted) {
-  for (let i = 0; i < gs[0].lines.length && hotHits < 20; i++) {
+  for (let i = 0; i < gs[0].lines.length && hotHits.length < 20; i++) {
     const l = gs[0].lines[i];
-    if (HOTRE.test(l) && ENUM.test(l)) { console.log(`- ${file}:${i + 1}  ${l.trim().slice(0, 90)}`); hotHits++; }
+    if (HOTRE.test(l) && ENUM.test(l)) { console.log(`- ${file}:${i + 1}  ${l.trim().slice(0, 90)}`); hotHits.push({ file, line: i + 1, excerpt: l.trim().slice(0, 90) }); }
   }
 }
-if (!hotHits) console.log("- (无命中，尝试调整 --hot)");
+if (!hotHits.length) console.log("- (无命中，尝试调整 --hot)");
+
+// ── 机器可读台账（coverage-check 消费: 守卫审计状态登记） ──
+if (JSON_OUT) {
+  const payload = {
+    target: resolve(ROOT).replace(/\\/g, "/"), generated: new Date().toISOString(),
+    guards: guards.map((g) => ({ file: g.file, line: g.line, name: g.name, lang: g.lang, audited: false })),
+    hot_hits: hotHits,
+  };
+  const tmp = `${JSON_OUT}.tmp`;
+  writeFileSync(tmp, JSON.stringify(payload, null, 2));
+  renameSync(tmp, JSON_OUT);
+  console.log(`\n[guard-audit] 台账已写 ${JSON_OUT.replace(/\\/g, "/")}（${guards.length} 守卫; audited 待登记）`);
+}
 
 console.log(`
 [枚举审计法三问]

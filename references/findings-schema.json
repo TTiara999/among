@@ -1,0 +1,458 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "among contest findings v2",
+  "description": "赛制模式 findings.json 数据契约（网信杯初赛）。字段用于 portfolio 聚类、报告 7 字段表装配、一致性校验。",
+  "type": "array",
+  "items": {
+    "type": "object",
+    "required": [
+      "id",
+      "title",
+      "status",
+      "version_range",
+      "preconditions",
+      "effect",
+      "root_cause",
+      "poc",
+      "cvss"
+    ],
+    "properties": {
+      "id": {
+        "type": "string",
+        "pattern": "^F-[0-9]{2,}$"
+      },
+      "title": {
+        "type": "string",
+        "minLength": 6
+      },
+      "status": {
+        "type": "string",
+        "enum": [
+          "confirmed",
+          "candidate",
+          "dismissed",
+          "open_proof_gap",
+          "rejected",
+          "duplicate"
+        ]
+      },
+      "version_range": {
+        "type": "string",
+        "minLength": 2
+      },
+      "preconditions": {
+        "oneOf": [
+          {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "minItems": 1
+          },
+          {
+            "type": "string"
+          }
+        ]
+      },
+      "effect": {
+        "type": "string",
+        "minLength": 4
+      },
+      "root_cause": {
+        "type": "object",
+        "required": [
+          "file",
+          "mechanism"
+        ],
+        "properties": {
+          "file": {
+            "type": "string"
+          },
+          "function": {
+            "type": "string"
+          },
+          "line": {
+            "type": [
+              "integer",
+              "string"
+            ]
+          },
+          "mechanism": {
+            "type": "string"
+          },
+          "fix_point": {
+            "type": "string"
+          },
+          "differentiation": {
+            "type": "string",
+            "description": "与同靶其他条目的差异，用于防同根因合并"
+          }
+        }
+      },
+      "poc": {
+        "type": "object",
+        "required": [
+          "path"
+        ],
+        "properties": {
+          "path": {
+            "type": "string",
+            "description": "相对成果包根目录，如 赛题1/PoC/PoC1/poc1.py"
+          },
+          "lang": {
+            "type": "string",
+            "enum": [
+              "python",
+              "bash",
+              "shell"
+            ]
+          },
+          "run": {
+            "type": "string"
+          }
+        }
+      },
+      "video": {
+        "type": "object",
+        "properties": {
+          "path": {
+            "type": "string"
+          },
+          "sha256": {
+            "type": "string"
+          }
+        }
+      },
+      "cvss": {
+        "type": "object",
+        "required": [
+          "vector",
+          "score"
+        ],
+        "properties": {
+          "vector": {
+            "type": "string",
+            "pattern": "^AV:[NALP]/AC:[LH]/PR:[NLH]/UI:[NR]/S:[UC]/C:[NLH]/I:[NLH]/A:[NLH]$"
+          },
+          "score": {
+            "type": "number",
+            "minimum": 0,
+            "maximum": 10
+          },
+          "band": {
+            "type": "string",
+            "enum": [
+              "危急",
+              "高危",
+              "中危",
+              "低危",
+              "不计"
+            ]
+          }
+        }
+      },
+      "novelty": {
+        "type": "object",
+        "properties": {
+          "result": {
+            "type": "string",
+            "enum": [
+              "not_public",
+              "suspected_public",
+              "unknown"
+            ]
+          },
+          "checked_at": {
+            "type": "string"
+          },
+          "sources": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          }
+        }
+      },
+      "discovery_path": {
+        "type": "string",
+        "description": "如：鉴权矩阵差集 → 路由 X 无装饰器 → 普通用户可达 admin 功能"
+      },
+      "severity": {
+        "type": "string"
+      },
+      "severity_hardened": {
+        "type": "string"
+      },
+      "metrics_note": {
+        "type": "string"
+      },
+      "owner": {
+        "type": "string",
+        "description": "靶主（复核要求 review.by 与 owner 不同）"
+      },
+      "product": {
+        "type": "string",
+        "description": "产品名（novelty-search 查询用，可选）"
+      },
+      "chain": {
+        "type": "object",
+        "description": "连锁收益：unlocks=预计可解锁的独立根因簇数（0/1/2）",
+        "properties": {
+          "unlocks": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 5
+          }
+        }
+      },
+      "impact_ladder": {
+        "type": "object",
+        "description": "单根因影响最大化阶梯（references/impact-chain.md）。achieved=已证明级别，ceiling=结构性上限；只有 achieved 可用于定级。",
+        "required": ["achieved"],
+        "properties": {
+          "achieved": {
+            "type": "string",
+            "enum": ["IM0", "IM1", "IM2", "IM3", "IM4", "IM5"]
+          },
+          "ceiling": {
+            "type": "string",
+            "enum": ["IM0", "IM1", "IM2", "IM3", "IM4", "IM5"]
+          },
+          "note": {
+            "type": "string"
+          },
+          "blocked_by": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "required": ["level", "reason"],
+              "properties": {
+                "level": {
+                  "type": "string",
+                  "enum": ["IM1", "IM2", "IM3", "IM4", "IM5"]
+                },
+                "reason": {
+                  "type": "string",
+                  "minLength": 4
+                },
+                "guard": {
+                  "type": "string",
+                  "description": "守卫位置 file:line"
+                },
+                "evidence": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "attempts": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "required": ["level", "action", "result"],
+              "properties": {
+                "ts": {
+                  "type": "string"
+                },
+                "level": {
+                  "type": "string",
+                  "enum": ["IM0", "IM1", "IM2", "IM3", "IM4", "IM5"]
+                },
+                "action": {
+                  "type": "string",
+                  "minLength": 3
+                },
+                "result": {
+                  "type": "string",
+                  "enum": ["success", "failed", "blocked", "not_attempted"]
+                },
+                "observable": {
+                  "type": "string"
+                },
+                "evidence": {
+                  "type": "string"
+                },
+                "log": {
+                  "type": "string"
+                }
+              }
+            }
+          }
+        }
+      },
+      "capability": {
+        "type": "object",
+        "description": "联动能力声明（references/impact-chain.md）：requires=前置能力，provides=后置能力；词表 domain:value。",
+        "properties": {
+          "requires": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "provides": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "terminal": {
+            "type": "boolean",
+            "description": "该发现本身是否为高价值终点（flag/exec/admin 等）"
+          }
+        }
+      },
+      "chain_multiplier": {
+        "type": "number",
+        "minimum": 1,
+        "maximum": 1.5,
+        "description": "显式连锁系数（优先级高于 chain.unlocks）"
+      },
+      "est_confirm_hours": {
+        "type": "number",
+        "minimum": 0,
+        "description": "待确认洞的剩余确认时间估计（仅用于决策，不影响得分）"
+      },
+      "review": {
+        "type": "object",
+        "description": "双人复核记录（高分洞必填）",
+        "properties": {
+          "by": {
+            "type": "string"
+          },
+          "at": {
+            "type": "string"
+          },
+          "cvss_verified": {
+            "type": "boolean"
+          },
+          "evidence_verified": {
+            "type": "boolean"
+          },
+          "root_cause_verified": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "by",
+          "at"
+        ]
+      },
+      "disposition": {
+        "type": "object",
+        "description": "未进 selected/buffer 时的签字处置（原因码+人+时间）",
+        "properties": {
+          "decision": {
+            "type": "string",
+            "enum": [
+              "dropped",
+              "deferred"
+            ]
+          },
+          "reason_code": {
+            "type": "string",
+            "enum": [
+              "false_positive",
+              "duplicate",
+              "out_of_scope",
+              "low_value",
+              "unreproducible",
+              "public"
+            ]
+          },
+          "reason": {
+            "type": "string"
+          },
+          "by": {
+            "type": "string"
+          },
+          "at": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "decision",
+          "reason_code",
+          "reason",
+          "by",
+          "at"
+        ]
+      },
+      "cluster": {
+        "type": "object",
+        "description": "同根因簇（显式保存变体路径，供报告/申诉引用）",
+        "properties": {
+          "key": {
+            "type": "string"
+          },
+          "chosen": {
+            "type": "string"
+          },
+          "variants": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "id": {
+                  "type": "string"
+                },
+                "path": {
+                  "type": "string"
+                },
+                "effect": {
+                  "type": "string"
+                }
+              }
+            }
+          }
+        }
+      },
+      "variant_of": {
+        "type": "string",
+        "description": "若该 finding 来自变体扫描，记录种子 F-XX"
+      },
+      "root_key": {
+        "type": "string",
+        "description": "根因键：file + function + fix_point（去重/多样性用）"
+      },
+      "evidence_level": {
+        "type": "string",
+        "enum": [
+          "E0",
+          "E1",
+          "E2",
+          "E3"
+        ],
+        "description": "证据层级：E0 猜测/E1 源码事实/E2 静态断言/E3 动态或实害"
+      },
+      "reachability": {
+        "type": "string",
+        "enum": [
+          "unauthenticated",
+          "user",
+          "admin",
+          "local",
+          "unknown"
+        ],
+        "description": "触发所需身份"
+      },
+      "slot": {
+        "type": "string",
+        "enum": [
+          "scoring",
+          "buffer",
+          "drop"
+        ],
+        "description": "10 槽位组合结果"
+      },
+      "is_variant": {
+        "type": "boolean",
+        "description": "是否为同根因变体（变体只作保险，不占不同根因名额）"
+      },
+      "original_id": {
+        "type": "string",
+        "description": "规范化前的原始编号（如 G-01/D-01）"
+      }
+    }
+  }
+}

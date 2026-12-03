@@ -1,9 +1,11 @@
 #!/usr/bin/env node
-// 一键审计流水线（赛事模式）—— 输入一个目录，自动完成: 基线→指纹→测绘→快扫→修复情报→候选清单
+// 一键审计流水线（赛事模式）—— 输入一个目录，自动完成: 基线→指纹→测绘→快扫→候选清单
+// 审计纪律（2026-11-23）: 漏洞识别只走目标代码实际审计——不设任何前置取巧阶段
+//   （不挖上游修复 commit/diff，不查 NVD/OSV 等已知 CVE 库；git-fix-hunt/sca-lite 已删除）
 // 透明协议: 每阶段打印【产物】与【决策点】; 全量日志落盘 tool-logs/; 确认环节显式交还（不做黑盒）
 // 用法: node audit-pipeline.mjs <目标目录 | targets.txt | 目录...> [--out <工作区>] [--top 10]
 //       单目录=单题流水线; targets.txt 或多目录=自动转 squad-triage 多题分诊
-import { spawnSync } from "node:child_process";
+import { spawnSync, spawn } from "node:child_process";
 import { existsSync, mkdirSync, writeFileSync, readFileSync, readdirSync, statSync } from "node:fs";
 import { basename, dirname, resolve, join } from "node:path";
 
@@ -37,9 +39,17 @@ if ((positional[0] || "").endsWith(".txt") || positional.length > 1) {
 
 mkdirSync(join(OUT, "tool-logs"), { recursive: true });
 
+const runFail = {};
 const run = (name, ...a) => {
   const r = spawnSync(process.execPath, [join(SCRIPTS, name), ...a], { encoding: "utf8", timeout: 120000, maxBuffer: 32 * 1024 * 1024 });
-  const out = (r.stdout || "") + (r.stderr ? "\n[stderr] " + r.stderr.slice(0, 500) : "");
+  let out = (r.stdout || "") + (r.stderr ? "\n[stderr] " + r.stderr.slice(0, 500) : "");
+  // 诚实性（2026-11-19 P0）: 超时/非零退出不得假成功—— DocumentServer 58k 文件 pristine 被 120s cap
+  // 杀死却打印 ✔ 的事故回灌；失败显式标记并进 runFail 供阶段打印消费
+  const failed = r.status !== 0 || r.signal != null;
+  if (failed) {
+    runFail[name] = { status: r.status, signal: r.signal };
+    out += `\n[✗] ${name} 退出 status=${r.status} signal=${r.signal}（超时或失败——本步产物不可信，见 runFail 处理）`;
+  }
   writeFileSync(join(OUT, "tool-logs", name.replace(".mjs", ".txt")), out);
   return out;
 };
@@ -49,8 +59,16 @@ const BAR = "═".repeat(58);
 
 // ═══════════ 阶段 0: 零改动基线 + 指纹 ═══════════
 log(`\n${BAR}\n  白盒审计流水线 · 赛事模式 —— ${basename(resolve(ROOT))}\n${BAR}`);
-log("【阶段 0/4】零改动基线 + 指纹判定（透明: 基线清单落盘, 审计可回溯）");
+log("【阶段 0/3】零改动基线 + 指纹判定（透明: 基线清单落盘, 审计可回溯）");
+log("【纪律】漏洞识别只走代码审计: 测绘→危险点→污点连线→守卫枚举→深读确认; 不取上游 diff/修复 commit, 不查已知 CVE 库");
 run("pristine-check.mjs", ROOT, "--save", join(OUT, "pristine-manifest.json"));
+let baselineBg = null;
+if (runFail["pristine-check.mjs"]) {
+  // 后台补跑基线（不阻塞流水线）；补跑完成前零改动证明不成立
+  const child = spawn(process.execPath, [join(SCRIPTS, "pristine-check.mjs"), ROOT, "--save", join(OUT, "pristine-manifest.json")], { detached: true, stdio: "ignore" });
+  child.unref();
+  baselineBg = child.pid;
+}
 
 // 指纹: 包名/版本
 const fp = [];
@@ -83,7 +101,18 @@ let fileCount = 0;
 })(ROOT, 0);
 const primary = Object.entries(langStat).sort((a, b) => b[1] - a[1])[0]?.[0] || "?";
 log(`  指纹: ${fp.join(" / ") || "未识别包名"} · 主语言 .${primary} (${fileCount} 源文件)`);
-log(`  [✔] 零改动基线 → ${OUT.replace(/\\/g, "/")}/pristine-manifest.json`);
+if (runFail["pristine-check.mjs"]) {
+  log(`  [✗] 零改动基线未建立（${runFail["pristine-check.mjs"].signal || "exit " + runFail["pristine-check.mjs"].status}）→ 后台补跑 pid=${baselineBg}；补跑完成前零改动证明不成立（收尾 --verify 会再核）`);
+} else {
+  log(`  [✔] 零改动基线 → ${OUT.replace(/\\/g, "/")}/pristine-manifest.json`);
+}
+// 伞仓库识别（2026-11-19 P2）: .gitmodules + 空 gitlink 子模块 → 壳仓库提示
+if (existsSync(join(ROOT, ".gitmodules"))) {
+  const gm = readFileSync(join(ROOT, ".gitmodules"), "utf8");
+  const paths = [...gm.matchAll(/path\s*=\s*(.+)/g)].map((m) => m[1].trim());
+  const empty = paths.filter((p) => { const d = join(ROOT, p); return existsSync(d) && readdirSync(d).length === 0; });
+  if (empty.length) log(`  [⚠] 伞仓库: ${empty.length}/${paths.length} 子模块为空 gitlink（${empty.slice(0, 4).join(", ")}）——壳仓库不得对空树冒充覆盖；物化用同壳提交已部署子模块，上游指针消失用 master 并强制版本差异声明（SKILL Step 0）`);
+}
 
 // 赛道识别（共享 classify.mjs——among-auto/among-squad/本流水线三方同源消费）
 let cls = null;
@@ -93,22 +122,32 @@ if (cls) {
   if (cls.gate) log(`  ⚠ 拍板门: ${cls.gate_reason.join("; ")} —— 需人工确认/改判`);
 } else log("  赛道: 识别失败（不影响后续阶段）");
 
+// ═══════════ 阶段 0.5: 关键符号定位（2026-11-18 改进 P1：废止布局记忆直 grep） ═══════════
+log("\n【阶段 0.5】关键符号定位表 → symbol-paths.json（深读队列与 grep 的路径依据；记忆布局只作假设）");
+try {
+  const smOut = run("symbol-map.mjs", ROOT, "--out", join(OUT, "symbol-paths.json"));
+  for (const l of smOut.split("\n").filter((l) => l.startsWith("── ")).slice(0, 6)) log("  " + l);
+} catch { log("  symbol-map 跳过（不影响后续阶段）"); }
+
 // ═══════════ 阶段 1: 攻击面测绘 ═══════════
-log("\n【阶段 1/4】攻击面测绘（产物: 深读队列 + 鉴权矩阵）");
-const wOut = run("file-weight.mjs", ROOT, "--top", String(TOP));
+log("\n【阶段 1/3】攻击面测绘（产物: 深读队列 + 鉴权矩阵）");
+// sink 台账先于定权（file-weight --sinks 消费；2026-11-19 P0）
+const sOut = run("web-sca.mjs", ROOT, "--json", join(OUT, "web-sca.json"));
+const wOut = run("file-weight.mjs", ROOT, "--top", String(TOP), "--json", join(OUT, "file-weight.json"), "--sinks", join(OUT, "web-sca.json"));
 const queueLines = (wOut.split("## 深读队列")[1] || "").split("\n").filter((l) => l.startsWith("- ")).slice(0, 3);
 log("  深读队列 top3:");
 for (const l of queueLines) log("   " + l.slice(2, 100));
-const aOut = run("auth-matrix.mjs", ROOT);
+const forcedN = (wOut.match(/sink 命中强制入队（(\d+) 个/) || [])[1];
+if (forcedN) log(`  sink 强制入队 ${forcedN} 个文件（低权重 sink 不蒸发）`);
+const aOut = run("auth-matrix.mjs", ROOT, "--json", join(OUT, "auth-matrix.json"));
 const noAuth = (aOut.match(/## 疑似无鉴权路由[\s\S]*?(?=\n##|$)/) || [""])[0].split("\n").filter((l) => l.startsWith("- ")).slice(0, TOP);
 log(`  鉴权矩阵: ${aOut.match(/路由总数 (\d+)/)?.[1] || "0"} 路由, 无鉴权候选 ${noAuth.length} 条`);
 
 // ═══════════ 阶段 2: 危险点快扫 ═══════════
-log("\n【阶段 2/4】危险点快扫（web-sca 污点连线 + guard-audit 守卫枚举）");
-const sOut = run("web-sca.mjs", ROOT);
+log("\n【阶段 2/3】危险点快扫（web-sca 污点连线 + guard-audit 守卫枚举）");
 const wiredN = sOut.match(/⚡ 源→汇连线（(\d+) 条/)?.[1] || "0";
 log(`  web-sca: ⚡污点连线 ${wiredN} 条（高置信候选）`);
-const gOut = run("guard-audit.mjs", ROOT);
+const gOut = run("guard-audit.mjs", ROOT, "--json", join(OUT, "guard-audit.json"));
 log(`  guard-audit: ${gOut.match(/定位到 (\d+) 个守卫函数/)?.[1] || "0"} 个守卫函数（枚举审计对象）`);
 let dOut = "(跳过: 非数据库目标)";
 if (existsSync(join(ROOT, "src", "commands")) || /redis|mysql|maria|postgres|mongo|sqlite/i.test(basename(ROOT))) {
@@ -116,25 +155,18 @@ if (existsSync(join(ROOT, "src", "commands")) || /redis|mysql|maria|postgres|mon
   log(`  db-surface: ${dOut.split("\n").filter((l) => l.startsWith("- [")).length} 条配置/命令风险`);
 }
 
-// ═══════════ 阶段 3: 修复情报 ═══════════
-log("\n【阶段 3/4】修复情报（有 .git 时挖安全 commit + 在版判定）");
-let fixOut = "(无 .git, 跳过——zip 目标改走 NVD 版本区间法)";
-if (existsSync(join(ROOT, ".git"))) {
-  fixOut = run("git-fix-hunt.mjs", ROOT, "--show", String(Math.min(TOP, 8)));
-  for (const l of fixOut.split("\n").filter((l) => l.startsWith("- ")).slice(0, 4)) log("   " + l.slice(2, 100));
-  // 浅克隆 → 修复挖掘受限，提示取回历史（缺失CVE/不完整修复路线依赖历史）
-  if (fixOut.includes("浅克隆")) log("   [⚠] 浅克隆：git fetch --unshallow（小仓库）或 --deepen=200（大仓库）后重挖，否则缺失CVE/不完整修复路线受限");
-} else log("  " + fixOut);
-
-// ═══════════ 阶段 4: 候选清单 + 透明决策点 ═══════════
-log("\n【阶段 4/4】候选汇总（预估收益排序）→ findings-draft.md + notes.md 骨架");
+// ═══════════ 阶段 3: 候选清单 + 透明决策点 ═══════════
+// （原"修复情报"阶段已删除——2026-11-23 纪律: 不挖上游修复 commit/diff、不查 CVE 库，
+//   候选全部来自目标代码审计产物，直接进入正式审计的深读确认环节）
+log("\n【阶段 3/3】候选汇总（预估收益排序）→ findings-draft.md + notes.md 骨架");
+log("  [纪律] 采集前先跑 steps-lint.mjs（契约/幂等/双编码三规则）；确认即取证（截图在复现当下落盘），报告阶段只装配不重审");
 const cand = [];
 for (const l of (sOut.match(/- [^\n]*⚡[^\n]*/g) || [])) cand.push({ src: "web-sca", gain: "高", line: l.slice(0, 110) });
 for (const l of (sOut.split("## 其余汇命中")[1] || "").split("\n").filter((l) => l.startsWith("- ")).slice(0, 5)) cand.push({ src: "web-sca", gain: "中", line: l.slice(0, 110) });
 for (const l of noAuth) cand.push({ src: "auth-matrix", gain: "高", line: l.slice(0, 110) });
 for (const l of gOut.split("\n").filter((l) => /^   L\d+/.test(l)).slice(0, 5)) cand.push({ src: "guard-audit", gain: "中", line: l.trim().slice(0, 110) });
 for (const l of (dOut.match(/- \[[^\n]*/g) || []).slice(0, 5)) cand.push({ src: "db-surface", gain: "高", line: l.slice(0, 110) });
-for (const l of fixOut.split("\n").filter((l) => l.includes("[!!")).slice(0, 5)) cand.push({ src: "git-fix-hunt", gain: "高", line: l.slice(0, 110) });
+for (const l of (aOut.split("## 库入口/默认暴露矩阵")[1] || "").split("\n").filter((l) => l.startsWith("- ")).slice(0, 5)) cand.push({ src: "auth-matrix-entry", gain: "中", line: l.slice(0, 110) });
 const order = { 高: 0, 中: 1, 低: 2 };
 cand.sort((a, b) => order[a.gain] - order[b.gain]);
 
@@ -145,6 +177,7 @@ const draft = `# 候选发现清单（自动汇总 · 待逐条确认——透�
 > 指纹: ${fp.join(" / ") || "未识别"} · 主语言 .${primary} · 源文件 ${fileCount}
 > 赛道: ${cls ? `${cls.primary.label}（置信度 ${cls.confidence}${cls.secondary?.length ? " · 副赛道 " + cls.secondary.map((x) => x.label).join("/") : ""}）` : "未识别"}
 > ⚠️ 本清单是**候选**不是结论: 每条需人工/AI 深读确认后才能进报告
+> 纪律: 候选全部来自目标代码审计（测绘/污点/守卫/入口）——不挖上游修复 commit/diff, 不查已知 CVE 库
 
 ## 候选（按预估收益排序; 全量日志见 tool-logs/）
 
@@ -160,7 +193,7 @@ ${cand.slice(0, 25).map((c, i) => `| ${i + 1} | ${c.src} | ${c.gain} | ${esc(c.l
 4. **交付核对**: 收尾跑 \`deliverables-check.mjs <本目录>\` 对照赛制逐项查缺
 
 ## 已有产物
-- 全量日志: \`tool-logs/\`（file-weight/auth-matrix/web-sca/guard-audit/git-fix-hunt/pristine-check）
+- 全量日志: \`tool-logs/\`（file-weight/auth-matrix/web-sca/guard-audit/pristine-check）
 - 零改动基线: \`pristine-manifest.json\`（收尾 --verify 出具审计前后一致证明）
 - 确认后的洞 → 填 notes.md findings 表 → PoC 进 poc/ → 报告进 report/
 `;
@@ -179,7 +212,7 @@ ${(wOut.split("## 深读队列")[1] || "").split("\n").filter((l) => l.startsWit
 |---|---|---|---|---|---|
 `);
 log(`  [✔] 候选 ${cand.length} 条 → findings-draft.md`);
-log(`  [✔] 笔记骨架 → notes.md · 全量日志 → tool-logs/ ×6`);
+log(`  [✔] 笔记骨架 → notes.md · 全量日志 → tool-logs/`);
 
 log(`\n${BAR}
 📌 透明决策点 —— 流水线到此为止, 以下由你接管:

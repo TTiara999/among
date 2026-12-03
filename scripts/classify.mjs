@@ -74,6 +74,8 @@ const MARKERS = {
     // Node Web 服务（含非标准框架，如 TiddlyWiki 自研 core-server）——修复纯 JS 项目误判智能体
     [/createServer|http\.Server|https\.Server|requestHandler|\bexpress\s*\(|fastify|koa|\.listen\s*\(\s*(port|\d)|app\.(get|post|put|delete|use)\s*\(\s*['"\/]/gi, 5, "Node Web 服务"],
     [/routes?\/|router\.(get|post|put|delete)|@app\.route|res\.(send|json|end|writeHead)|req\.url/gi, 3, "HTTP 路由/响应"],
+    // TiddlyWiki 系指纹（2026-11-18 改进 P1：自研 core-server 模块式路由靶）
+    [/tiddlywiki|core-server\/server|boot\/boot\.js|\$tw\./gi, 6, "TiddlyWiki 指纹"],
   ]},
   mail: { label: "邮件", patterns: [
     // 不收 bare "postfix"(算法记号误报: redis rax.c / duallistbox.js) 与 bare "envelope"(API 响应封装/图标名)
@@ -99,6 +101,7 @@ const MARKERS = {
 
 // ── 4. 指纹（manifests/README 识别已知项目名） ──
 const IDENTITY = [
+  [/tiddlywiki/i, "TiddlyWiki"],
   [/roundcube|rcube/i, "Roundcube"], [/zimbra/i, "Zimbra"], [/redis/i, "Redis"],
   [/thinkphp/i, "ThinkPHP"], [/ruoyi/i, "若依"], [/jeecg/i, "JeecgBoot"],
   [/\bdify\b|langflow|flowise|ragflow|maxkb|\bn8n\b|langchain|smolagents/i, "智能体平台"],
@@ -194,8 +197,8 @@ if (ratio("java") >= 0.5) score.web += 2;
 
 // ── 8. 结果组装 ──
 const DISPATCH = {
-  agent:  { playbook: "among/SKILL.md 六步 + references/ctf-playbook.md", tools: "audit-pipeline → auth-matrix → git-fix-hunt", poc_form: "HTTP 请求 + Prompt 载荷", warning: "白盒优先鉴权矩阵+执行端点; Prompt 注入仅 C 型在线挑战主力" },
-  web:    { playbook: "among/references/category-playbooks.md §一", tools: "web-sca → auth-matrix → guard-audit", poc_form: "HTTP 请求 (curl)", warning: "80% 脚手架: 指纹→版本CVE变体→只精读二次开发 20%; Java 鉴权在拦截器链" },
+  agent:  { playbook: "among/SKILL.md 六步 + references/ctf-playbook.md", tools: "audit-pipeline → auth-matrix → web-sca", poc_form: "HTTP 请求 + Prompt 载荷", warning: "白盒优先鉴权矩阵+执行端点; Prompt 注入仅 C 型在线挑战主力" },
+  web:    { playbook: "among/references/category-playbooks.md §一", tools: "web-sca → auth-matrix → guard-audit", poc_form: "HTTP 请求 (curl)", warning: "80% 脚手架: 指纹→守卫完整性审计→只精读二次开发 20%; Java 鉴权在拦截器链" },
   mail:   { playbook: "among/references/category-playbooks.md §三", tools: "guard-audit → web-sca", poc_form: "SMTP 恶意邮件", warning: "攻击者=发件人/受害者=收件管理员: 打渲染时不打请求时; 一个守卫函数=一串洞" },
   db:     { playbook: "among/references/category-playbooks.md §四", tools: "db-surface → guard-audit", poc_form: "Socket 协议请求", warning: "C 层战略性放弃: 战场在认证层+命令分发表; 新命令忘打 ACL flag 是经典 0day" },
   office: { playbook: "among/references/category-playbooks.md §五", tools: "docx-evil → guard-audit", poc_form: "恶意文档 (crafted zip+xml)", warning: "管线四链: 解压/XML/内容/服务; LibreOffice 巨件只做 XXE/宏/解析库" },
@@ -204,7 +207,21 @@ const DISPATCH = {
 const ranked = Object.entries(score).map(([key, s]) => ({ key, label: MARKERS[key].label, score: s })).sort((a, b) => b.score - a.score);
 const total = ranked.reduce((t, x) => t + x.score, 0);
 const prim = ranked[0];
-const confidence = total > 0 ? Math.round((prim.score / total) * 100) / 100 : 0;
+let confidence = total > 0 ? Math.round((prim.score / total) * 100) / 100 : 0;
+// 负证据封顶（2026-11-18 改进 P1）：agent 主判但 manifest 无 LLM SDK 依赖 → 置信度封顶 0.3
+// （TiddlyWiki5 审计曾误判智能体 0.4；文档/测试目录的弱标记不应压过 Web 硬指纹）
+if (prim.key === "agent") {
+  let manifestHard = false;
+  for (const m of ["package.json", "requirements.txt", "pyproject.toml", "Pipfile"]) {
+    const p = join(ROOT_ABS, m);
+    if (!existsSync(p)) continue;
+    try { if (/langchain|llama[-_]?index|openai|anthropic|dashscope|zhipu|ollama|deepseek|bailian/i.test(readFileSync(p, "utf8"))) manifestHard = true; } catch {}
+  }
+  if (!manifestHard) {
+    confidence = Math.min(confidence, 0.3);
+    gateReason.push("负证据: manifest 无 LLM SDK 依赖, agent 置信度封顶 0.3——优先复核 Web");
+  }
+}
 const secondary = ranked.slice(1).filter((x) => x.score >= 0.5 * prim.score && x.score > 0);
 const gateReason = [];
 if (prim.score < 15) gateReason.push(`证据稀疏(主赛道 ${prim.score} 分 < 15)`);
@@ -267,5 +284,5 @@ if (result.gate) {
 } else {
   L.push(`📌 拍板门(常规): 默认 ${prim.label} —— 确认即走; 改判直接说类别名`);
 }
-L.push("   C/D 形态提示: 无源码只有环境=C 型在线挑战(直走 ctf-playbook §C); 给定 CVE 编号=D 型复现(git-fix-hunt)");
+L.push("   C/D 形态提示: 无源码只有环境=C 型在线挑战(直走 ctf-playbook §C); 给定 CVE 编号=D 型复现(给定版本源码上代码审计定位, 不取修复 diff)");
 console.log(L.join("\n"));

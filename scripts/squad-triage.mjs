@@ -55,6 +55,11 @@ for (const t of targets) {
     candidates, high_conf: highConf, source_files: cls?.source_files || 0, score,
     gate: cls?.gate || false, confidence: cls?.confidence ?? 0, secondary: (cls?.secondary || []).map((x) => x.label).join("/"),
     workspace: `audit-${name}`,
+    // 编排状态机（2026-11-19 借鉴 strix AgentCoordinator 语义 P1-6/7, squad-status.mjs 维护）:
+    // status: triaged→deep-diving→confirmed→delivered | stalled | wind-down（收尾预留强制）
+    // 焦点计时持久化: 会话重启不重置止损时钟; confirmed_ids 从工作区 findings.json 权威读取（不信任线程散文）
+    status: "triaged", confirmed_ids: [], focus_started_at: null, budget_spent_min: 0,
+    last_activity: new Date().toISOString(), note: "",
   });
 }
 
@@ -86,13 +91,13 @@ L.push(`> 目标数 ${cards.length} · 深挖配额 ${TOP} · 打分 = (候选�
 L.push("");
 L.push("## 组合排序（全量）");
 L.push("");
-L.push("| 排名 | 靶 | 类 | 形态 | 候选 | 高置信 | 源文件 | 分诊分 | 拍板门 |");
-L.push("|---|---|---|---|---|---|---|---|---|");
-cards.forEach((c, i) => L.push(`| ${i + 1} | ${esc(c.name)} | ${c.category}${c.secondary ? `(副:${esc(c.secondary)})` : ""} | ${c.form} | ${c.candidates} | ${c.high_conf} | ${c.source_files} | ${c.score} | ${c.gate ? "⚠必停" : "常规"} |`));
+L.push("| 排名 | 靶 | 类 | 形态 | 候选 | 高置信 | 源文件 | 分诊分 | 拍板门 | 状态 | 确认洞 |");
+L.push("|---|---|---|---|---|---|---|---|---|---|---|");
+cards.forEach((c, i) => L.push(`| ${i + 1} | ${esc(c.name)} | ${c.category}${c.secondary ? `(副:${esc(c.secondary)})` : ""} | ${c.form} | ${c.candidates} | ${c.high_conf} | ${c.source_files} | ${c.score} | ${c.gate ? "⚠必停" : "常规"} | ${c.status} | ${c.confirmed_ids.length} |`));
 L.push("");
 L.push(`## 深挖短名单（配额 ${TOP} + 赛道覆盖补位）`);
 L.push("");
-for (const c of short) L.push(`- [ ] **${esc(c.name)}**（${c.category} · 分 ${c.score}）→ among-auto 流程 · 工作区 \`${c.workspace}/\``);
+for (const c of short) L.push(`- [${c.status === "confirmed" || c.status === "delivered" ? "x" : " "}] **${esc(c.name)}**（${c.category} · 分 ${c.score} · ${c.status}）→ among-auto 流程 · 工作区 \`${c.workspace}/\``);
 L.push("");
 L.push("## 波次建议（同类连续，波内零切换）");
 L.push("");
@@ -102,5 +107,11 @@ L.push("## 候选级保留（已测绘，不深挖）");
 L.push("");
 for (const c of cards.filter((c) => !used.has(c.name))) L.push(`- ${esc(c.name)}（${c.category} · ${c.candidates} 候选）——分诊证据保留在 ${c.workspace}/，收尾时并进组合报告`);
 writeFileSync(join(OUT, "dashboard.md"), L.join("\n"));
-writeFileSync(join(OUT, "squad-triage.json"), JSON.stringify({ generated: new Date().toISOString(), top: TOP, cards, short: short.map((c) => c.name), waves }, null, 2));
+writeFileSync(join(OUT, "squad-triage.json"), JSON.stringify({
+  generated: new Date().toISOString(), top: TOP, cards, short: short.map((c) => c.name), waves,
+  // 编排元数据（squad-status.mjs init 维护）: deadline=组合截止时间, hole_budget_min=单洞注意力预算,
+  // reserve_min=收尾预留（借鉴 strix 90% reserve: 报告预算必须被预留而不是被剩余, T-reserve 硬切装配）
+  meta: { deadline: null, hole_budget_min: 30, reserve_min: 30 },
+}, null, 2));
 console.log(`[squad-triage] ${cards.length} 靶分诊完成 → ${OUT.replace(/\\/g, "/")}/dashboard.md`);
+console.log(`  编排状态机: node ../among-squad/scripts/squad-status.mjs ${OUT.replace(/\\/g, "/")} init --deadline <ISO> → update/report/thread-report`);

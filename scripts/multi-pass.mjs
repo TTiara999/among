@@ -3,15 +3,34 @@
 // 每次运行 = 一轮(可 --passes N 连跑 N 轮), 每轮用 7 个独立镜头重扫全库,
 // 命中累积进 findings-registry.json(去重键: file:line|rule), 已确认条目跨轮保留并累计命中轮次。
 // 登记库三层结构（事实-意图图, 学 sapper-v2）: fact(是什么) + intent(下一步) + status(状态机)
-//   status: candidate(待确认) → confirmed(已确认) → playbooked(已蒸馏模式卡) | dismissed(已排除)
+//   status: candidate(待确认) → confirmed(已确认) → playbooked(已蒸馏模式卡)
+//           candidate/confirmed → open_proof_gap(证据缺口: 确认不了也排除不了) → confirmed/dismissed
+//           任何活跃态 → dismissed(已排除, 必须给守卫引用理由)
+//   2026-11-19 借鉴 strix counterevidence 三态闭合纪律:
+//     · dismissed 必须 --reason 含守卫引用(file:line 或 L<行> 函数名())——排除成本 > 确认成本
+//     · open_proof_gap 承接"信息缺失≠安全证明"（strix: missing evidence is not evidence of absence）
+//     · 状态转移校验: dismissed/playbooked 改动需 --reopen 留痕; playbooked 必须先 confirmed 且 --card 真实存在
+//     · 前缀匹配改 startsWith（修 includes 任意位置子串误伤）; 命中 key 逐条亮出
+//   2026-11-19 借鉴 strix ReportState 崩溃一致性: 原子写(temp+rename); 损坏报错备份绝不静默清空
 // 产物: findings-registry.json + findings-draft.md(按镜头分组, 标注状态) + tool-logs/multipass-pass<N>.log
 // 零改动原则: 对目标目录只读; 全部产物只写工作区。
 // 用法: node multi-pass.mjs <目标目录> --out <工作区> [--passes 3] [--modes sink,guard,...]
-//       node multi-pass.mjs <目标目录> --out <工作区> --confirm <key前缀>   # 标记 confirmed
-//       node multi-pass.mjs <目标目录> --out <工作区> --dismiss <key前缀>   # 标记 dismissed
-//       node multi-pass.mjs <目标目录> --out <工作区> --playbook <key前缀>  # 标记 playbooked
-import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync, statSync } from "node:fs";
-import { join, relative, resolve } from "node:path";
+//       node multi-pass.mjs <目标目录> --out <工作区> --confirm <key前缀>
+//       node multi-pass.mjs <目标目录> --out <工作区> --dismiss <key前缀> --reason "guards.py:42 is_local_url() 枚举完备, 所有可达路径经此守卫"
+//       node multi-pass.mjs <目标目录> --out <工作区> --gap <key前缀> --reason "缺第二账号无法对照 token 熵"
+//       node multi-pass.mjs <目标目录> --out <工作区> --playbook <key前缀> --card PB-03
+//       （--reopen 修饰符: 允许改动 dismissed/playbooked 终态条目, 留 reopenedAt 痕）
+import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync, statSync, renameSync, copyFileSync } from "node:fs";
+import { join, relative, resolve, dirname } from "node:path";
+import { fileURLToPath } from "node:url";
+
+const SCRIPT_DIR = dirname(fileURLToPath(import.meta.url));
+// 原子写（借鉴 strix: tempfile+rename, 防写中断损坏登记库）
+const writeJsonAtomic = (path, obj) => {
+  const tmp = `${path}.tmp-${process.pid}`;
+  writeFileSync(tmp, JSON.stringify(obj, null, 2));
+  renameSync(tmp, path);
+};
 
 const args = process.argv.slice(2);
 const TARGET = args[0];
@@ -23,14 +42,19 @@ const mIdx = args.indexOf("--modes");
 const modes = mIdx >= 0 ? args[mIdx + 1].split(",") : ["sink", "guard", "trust", "config", "deserial", "redos", "pathbuild"];
 mkdirSync(join(WS, "tool-logs"), { recursive: true });
 
-// ── 状态管理命令（--confirm/--dismiss/--playbook <key前缀>） ──
+// ── 状态管理命令（--confirm/--dismiss/--gap/--playbook <key前缀>） ──
 const STATUS_CMDS = [
-  { flag: "--confirm",  status: "confirmed",  intent: "已确认 → 待入 notes.md 报告" },
-  { flag: "--dismiss",  status: "dismissed",  intent: "已排除（负结果, 防复审计）" },
-  { flag: "--playbook", status: "playbooked", intent: "已蒸馏为模式卡（references/playbooks/）" },
+  { flag: "--confirm",  status: "confirmed",     intent: "已确认 → 待入 notes.md 报告" },
+  { flag: "--dismiss",  status: "dismissed",     intent: "已排除（负结果, 防复审计）" },
+  { flag: "--gap",      status: "open_proof_gap", intent: "证据缺口 → 补证据后 --confirm 或带守卫引用 --dismiss" },
+  { flag: "--playbook", status: "playbooked",    intent: "已蒸馏为模式卡（references/playbooks.md）" },
 ];
 const statusCmd = STATUS_CMDS.find((c) => args.includes(c.flag));
 const statusKeyPrefix = statusCmd ? args[args.indexOf(statusCmd.flag) + 1] : null;
+const flagVal = (name) => { const i = args.indexOf(name); return i >= 0 ? args[i + 1] : null; };
+const REASON = flagVal("--reason");
+const CARD = flagVal("--card");
+const REOPEN = args.includes("--reopen");
 
 // ── 镜头定义（每条规则: 唯一 id / 严重度提示 / 正则 / 目标后缀 / 判读要点） ──
 const LENSES = {
@@ -100,23 +124,92 @@ const walk = (d) => {
 walk(TARGET);
 
 // ── 登记库（跨轮累积, 事实-意图图三层结构） ──
+// 借鉴 strix ReportState: 损坏时抛异常而非静默清空——否则累积的 confirmed/dismissed 历史无声蒸发
 const REG_PATH = join(WS, "findings-registry.json");
 let registry = { created: new Date().toISOString(), entries: {} };
-if (existsSync(REG_PATH)) { try { registry = JSON.parse(readFileSync(REG_PATH, "utf8")); } catch {} }
+if (existsSync(REG_PATH)) {
+  const raw = readFileSync(REG_PATH, "utf8");
+  try { registry = JSON.parse(raw); }
+  catch (e) {
+    const backup = `${REG_PATH}.corrupt-${Date.now()}.json`;
+    copyFileSync(REG_PATH, backup);
+    console.error(`[multi-pass] 登记库 JSON 损坏（${e.message}）——已备份原件到 ${backup}`);
+    console.error("  绝不静默重置: 请人工修复或从备份恢复后重跑（历史 confirmed/dismissed 是核心资产）");
+    process.exit(1);
+  }
+  if (!registry || typeof registry !== "object" || !registry.entries) {
+    console.error("[multi-pass] 登记库结构非法（缺 entries）——同上, 不静默重置");
+    process.exit(1);
+  }
+}
 
-// 状态管理命令处理（更新匹配前缀的条目）
+// ── 状态管理命令处理（三态闭合纪律 + 转移校验, 借鉴 strix counterevidence） ──
+// 守卫引用: file:line 形态, 或 guard-audit 摘录形态 "L<行> 函数名()"
+const hasGuardRef = (s) => /[\w./-]+:\d+/.test(s) || (/L\d+/.test(s) && /\w+\s*\(/.test(s));
+const PLAYBOOKS_PATH = join(SCRIPT_DIR, "..", "references", "playbooks.md");
 if (statusCmd && statusKeyPrefix) {
-  let updated = 0;
-  for (const key of Object.keys(registry.entries)) {
-    if (key.includes(statusKeyPrefix)) {
-      registry.entries[key].status = statusCmd.status;
-      registry.entries[key].intent = statusCmd.intent;
-      registry.entries[key].statusChangedAt = new Date().toISOString();
-      updated++;
+  // 门槛校验（排除/缺口的成本必须高于确认——反漏报核心）
+  if (statusCmd.status === "dismissed") {
+    if (!REASON || REASON.trim().length < 10) {
+      console.error("[multi-pass] --dismiss 必须 --reason ≥10 字, 说明哪个守卫挡住了所有可达路径");
+      console.error('  例: --reason "guards.py:42 is_local_url() 枚举完备, 入口到 sink 必经此守卫"');
+      console.error("  纪律: 信息缺失≠安全证明（strix counterevidence）——确认不了也排除不了请用 --gap");
+      process.exit(1);
+    }
+    if (!hasGuardRef(REASON)) {
+      console.error("[multi-pass] --dismiss 理由必须含守卫引用: file:line（如 guards.py:42）或 guard-audit 形态（L42 is_local_url()）");
+      console.error("  无具体控制点的排除不算结构性证明, 不接受");
+      process.exit(1);
     }
   }
-  writeFileSync(REG_PATH, JSON.stringify(registry, null, 2));
-  console.log(`[状态更新] ${statusCmd.flag} "${statusKeyPrefix}" → ${updated} 条 → ${statusCmd.status}`);
+  if (statusCmd.status === "open_proof_gap" && (!REASON || REASON.trim().length < 8)) {
+    console.error("[multi-pass] --gap 必须 --reason ≥8 字, 说明缺什么证据/为什么够不到（如: 缺第二账号无法对照 token 熵）");
+    process.exit(1);
+  }
+  if (statusCmd.status === "playbooked") {
+    if (!CARD || !/^PB-\d{2,}$/.test(CARD)) {
+      console.error("[multi-pass] --playbook 必须 --card PB-XX（真实模式卡编号）");
+      process.exit(1);
+    }
+    const pb = existsSync(PLAYBOOKS_PATH) ? readFileSync(PLAYBOOKS_PATH, "utf8") : "";
+    if (!new RegExp(`^##\\s+${CARD}\\b`, "m").test(pb)) {
+      console.error(`[multi-pass] 模式卡 ${CARD} 不存在于 references/playbooks.md——蒸馏闭环必须指向真实卡（赛后新洞先回灌新卡）`);
+      process.exit(1);
+    }
+  }
+  // 前缀匹配（startsWith, 修 includes 任意位置子串误伤）; 命中 key 逐条亮出
+  const matched = Object.keys(registry.entries).filter((k) => k.startsWith(statusKeyPrefix));
+  if (!matched.length) {
+    console.error(`[multi-pass] 前缀 "${statusKeyPrefix}" 无匹配条目（key 形态: file:line|RULE, 前缀从头部匹配）`);
+    process.exit(1);
+  }
+  const now = new Date().toISOString();
+  let updated = 0, skipped = 0;
+  for (const key of matched) {
+    const e = registry.entries[key];
+    const cur = e.status ?? "candidate";
+    // 转移合法性: 终态(dismissed/playbooked)改动需 --reopen; playbooked 必须先 confirmed
+    if ((cur === "dismissed" || cur === "playbooked") && cur !== statusCmd.status && !REOPEN) {
+      console.log(`  [跳过] ${key}: ${cur} 是终态, 改动需 --reopen 留痕`);
+      skipped++; continue;
+    }
+    if (statusCmd.status === "playbooked" && cur !== "confirmed" && cur !== "playbooked") {
+      console.log(`  [跳过] ${key}: 蒸馏前必须先 --confirm（当前 ${cur}）`);
+      skipped++; continue;
+    }
+    if (cur === "dismissed" && REOPEN) e.reopenedAt = now;
+    if (cur === "playbooked" && REOPEN) e.reopenedAt = now;
+    e.status = statusCmd.status;
+    e.intent = statusCmd.intent;
+    e.statusChangedAt = now;
+    if (statusCmd.status === "dismissed") e.dismiss_reason = REASON.trim();
+    if (statusCmd.status === "open_proof_gap") e.gap_reason = REASON.trim();
+    if (statusCmd.status === "playbooked") e.card_id = CARD;
+    console.log(`  [更新] ${key}: ${cur} → ${statusCmd.status}`);
+    updated++;
+  }
+  writeJsonAtomic(REG_PATH, registry);
+  console.log(`[状态更新] ${statusCmd.flag} "${statusKeyPrefix}" → ${updated} 条更新${skipped ? `, ${skipped} 条跳过` : ""} → ${statusCmd.status}`);
   process.exit(0);
 }
 
@@ -160,9 +253,10 @@ for (let pass = 1; pass <= passes; pass++) {
 const entries = Object.values(registry.entries).sort((a, b) => (a.sev.length - b.sev.length) || a.key.localeCompare(b.key));
 const active = entries.filter((e) => (e.status ?? "candidate") !== "dismissed");
 const dismissed = entries.filter((e) => e.status === "dismissed");
-const STATUS_ICON = { candidate: "◻", confirmed: "✔", playbooked: "🃏", dismissed: "✗" };
+const gapEntries = entries.filter((e) => e.status === "open_proof_gap");
+const STATUS_ICON = { candidate: "◻", confirmed: "✔", playbooked: "🃏", dismissed: "✗", open_proof_gap: "⚠" };
 
-let md = `# 候选发现登记库（多镜头 × 反复检测 · 事实-意图图 · 累积）\n\n> 目标: ${relative(WS, TARGET) || TARGET} · 轮次: ${passes} · 镜头: ${modes.join("/")}\n> 活跃 ${active.length} 条 + 已排除 ${dismissed.length} 条（去重键 file:line|rule）\n> 状态机: ◻ candidate → ✔ confirmed（--confirm）→ 🃏 playbooked（--playbook）| ✗ dismissed（--dismiss）\n\n`;
+let md = `# 候选发现登记库（多镜头 × 反复检测 · 事实-意图图 · 累积）\n\n> 目标: ${relative(WS, TARGET) || TARGET} · 轮次: ${passes} · 镜头: ${modes.join("/")}\n> 活跃 ${active.length} 条（含证据缺口 ${gapEntries.length}）+ 已排除 ${dismissed.length} 条（去重键 file:line|rule）\n> 状态机: ◻ candidate → ✔ confirmed（--confirm）→ 🃏 playbooked（--playbook --card PB-XX）| ✗ dismissed（--dismiss --reason 守卫引用）| ⚠ open_proof_gap（--gap --reason 缺什么证据）\n> 纪律: 信息缺失≠安全证明——确认不了也排除不了进 ⚠, 不许静默丢弃\n\n`;
 for (const mode of modes) {
   const lens = LENSES[mode]; if (!lens) continue;
   const group = active.filter((e) => e.mode === mode);
@@ -170,24 +264,30 @@ for (const mode of modes) {
   md += `## 镜头 ${mode} · ${lens.name}（${group.length}）\n\n`;
   for (const e of group) {
     const st = STATUS_ICON[e.status ?? "candidate"];
-    md += `- ${st} [${e.sev}] \`${e.file}:${e.line}\` ${e.rule} · 轮次${[...new Set(e.passes)].join(",")}\n    - fact: ${e.fact}\n    - intent: ${e.intent}\n    > ${e.excerpt}\n`;
+    const extra = e.card_id ? ` · 卡 ${e.card_id}` : e.status === "open_proof_gap" && e.gap_reason ? ` · 缺口: ${e.gap_reason}` : "";
+    md += `- ${st} [${e.sev}] \`${e.file}:${e.line}\` ${e.rule} · 轮次${[...new Set(e.passes)].join(",")}${extra}\n    - fact: ${e.fact}\n    - intent: ${e.intent}\n    > ${e.excerpt}\n`;
   }
   md += "\n";
 }
+if (gapEntries.length) {
+  md += `## ⚠ 证据缺口（open_proof_gap · ${gapEntries.length} · 信息缺失≠安全证明）\n\n`;
+  for (const e of gapEntries) md += `- ⚠ \`${e.file}:${e.line}\` ${e.rule} · ${e.gap_reason || "(未说明)"}\n`;
+  md += "\n";
+}
 if (dismissed.length) {
-  md += `## 已排除（负结果, 防复审计 · ${dismissed.length}）\n\n`;
-  for (const e of dismissed) md += `- ✗ \`${e.file}:${e.line}\` ${e.rule} · ${e.intent}\n`;
+  md += `## 已排除（负结果, 防复审计 · ${dismissed.length} · 每条必须含守卫引用）\n\n`;
+  for (const e of dismissed) md += `- ✗ \`${e.file}:${e.line}\` ${e.rule} · ${e.dismiss_reason || e.intent}\n`;
   md += "\n";
 }
 writeFileSync(join(WS, "findings-draft.md"), md);
-writeFileSync(REG_PATH, JSON.stringify(registry, null, 2));
+writeJsonAtomic(REG_PATH, registry);
 
 const sevCount = {};
 for (const e of active) sevCount[e.sev] = (sevCount[e.sev] || 0) + 1;
-const stCount = { candidate: 0, confirmed: 0, playbooked: 0 };
+const stCount = { candidate: 0, confirmed: 0, playbooked: 0, open_proof_gap: 0 };
 for (const e of entries) { const s = e.status ?? "candidate"; if (stCount[s] !== undefined) stCount[s]++; }
 console.log(`══════════ 多镜头反复检测 · ${passes} 轮完成 ══════════`);
 console.log(`  镜头: ${modes.join(" / ")} · 文件: ${files.length}`);
 console.log(`  累积: ${entries.length} 条（活跃 ${active.length}: ${Object.entries(sevCount).map(([k, v]) => `${k}×${v}`).join(" ")} · 已排除 ${dismissed.length}）`);
-console.log(`  状态机: ◻待确认 ${stCount.candidate} · ✔已确认 ${stCount.confirmed} · 🃏已蒸馏 ${stCount.playbooked}`);
-console.log(`  [✔] findings-registry.json（跨轮累积+状态） · findings-draft.md（分组+状态） · tool-logs/multipass-pass*.log`);
+console.log(`  状态机: ◻待确认 ${stCount.candidate} · ✔已确认 ${stCount.confirmed} · 🃏已蒸馏 ${stCount.playbooked} · ⚠证据缺口 ${stCount.open_proof_gap}`);
+console.log(`  [✔] findings-registry.json（跨轮累积+状态, 原子写） · findings-draft.md（分组+状态） · tool-logs/multipass-pass*.log`);

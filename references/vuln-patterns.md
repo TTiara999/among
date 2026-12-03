@@ -303,3 +303,45 @@ grep -rn -E "merge\(|deepmerge|\.extend\(|Object\.assign\(" --include="*.ts" --i
 
 ### 修复建议
 默认凭证启动时强制生成；登录限速+锁定；统一错误响应；高熵随机 token。
+
+## 15. URL 语义先模拟（2026-11-18 · 双编码假设入 steps 前置）
+
+### 脆弱代码特征
+PoC/steps 含 `%25` 双编码，假设"handler 双层解码 ⇒ 绕过守卫"。
+
+### 模拟 recipe（1 行调用，先于入 steps）
+```bash
+node -e "const u=new URL('http://x/files/C:%252FUsers%252Fa.txt');console.log(u.pathname)"
+# pathname 把 % 重编码 → %25 保留 ⇒ handler 单层解码只得到 %2F 字面量 ⇒ 双编码不绕过
+node -e "const u=new URL('http://x/files/C:%2FUsers%2FLENOVO/a.txt');console.log(u.pathname)"
+# 单层 %2F 保留于 pathname（不作分隔符）⇒ handler 解码出 / ⇒ 守卫失效时绕过成立
+```
+
+### 判定
+WHATWG URL 三行为：纯点段（`%2e%2e` 整段）规范化丢弃；`%2F` 解码但不作路径分隔符、序列化保留；`%25` 重编码。
+**按模拟结果写断言**（双编码变体列阴性对照）；steps-lint L3 对 %25 模式自动提醒。
+
+### 已知实例
+TiddlyWiki5 F-01：跨盘符明文/单层编码绕过成立；双编码变体 404（阴性）。
+
+## 16. 日志/输出注入 CWE-117（2026-11-19 增 · smolagents 漏报回灌）
+
+### 模式
+沙箱/子进程/工具回传的 stdout/stderr 含终端转义序列（`\x1b`/ANSI）或控制字符，未经净化进入宿主日志/终端/UI → 日志伪造、终端标题改写、视觉欺骗（低危但真实）。
+```python
+# sink 例：remote_executors 把沙箱 stdout 直接 logger.info/print
+logger.info("sandbox output: %s", result.stdout)   # stdout 攻击者可控（沙箱内代码）
+```
+### 判定
+回传通道内容攻击者可控 + 消费侧无转义净化 = 立案（Low）；与沙箱逃逸组链时作放大器注明。
+### 已知实例
+strix smolagents vuln-0005（remote_executors.py:450）；我方全文读仍漏（模式库此前无此类）。
+
+## 17. 库入口默认暴露 CWE-1188（2026-11-19 增 · GradioUI 漏报回灌）
+
+### 模式
+库自带 UI/服务入口的**默认参数**即对外暴露且无鉴权：`launch(share=True, debug=True)`、`app.run(host="0.0.0.0", debug=True)`、`auth=None`、`allow_origin='*'`、Gateway CMD 无 token。文档推荐用法即中招。
+### 判定
+默认值 grep（Step 2 新增块）+ 入口矩阵逐条核 auth/origin/host；与"应用显式配置才暴露"区分——**默认即暴露**不按条件性降档。
+### 已知实例
+strix smolagents vuln-0006（gradio_ui.py:422/430）；我方 F-05 只扫 remote_executors 的 Jupyter Gateway，同类横向未扩到 launcher。

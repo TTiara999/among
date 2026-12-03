@@ -13,23 +13,25 @@
 
 优先级（0 基础 × 模式固化度）：**Web > 智能体 > 邮件 > 数据库 > 办公**
 
+> **本机工具调用**：五赛道主力工具的具体命令、Java 利用链限制（--add-opens/CC6）、浏览器截图 recipe 见 `deployed-tools.md`；起靶 runbook 见 `local-lab.md`。
+
 > **C/C++ 靶验证分级（数据库/邮件/办公常见，2026-11 练习校准）**：
 > - **能编译**（KeyDB/OpenSMTPD 等，备齐 dev 头见 local-lab §〇）→ 起实例做 Tier3 环境级 + `repro-runner --repeat 5` 锁稳定性。KeyDB 7 洞、OpenSMTPD F-01 走私均如此验证。
 > - **不能全量编译**（LibreOffice basic 需整个 LO）→ **Tier2 组件级**：`harness-gen.mjs <文件> <行号>` 抽取漏洞函数，链接真实 `.o`（如 OpenSMTPD `to.o`）+ stub 构造输入证明崩溃/越界（实证 F-02 `text_to_userinfo` 组件级 5/5 stack smashing）。如实标 Tier2，不伪装 Tier3。
 > - **纯静态**→ Tier1，m5 稳定性封顶 3，标注"待靶场 5 连测"。
 > - **CRLF 坑**：Windows 检出副本编译前 `sed -i 's/\r$//' *.sh`（不改目标）；跨平台零改动校验用 `pristine-check --normalize-crlf`。
-> - **分叉靶缺失 CVE**：KeyDB←Redis 等分叉，上游已修但分叉未合入的 CVE 仍在（git-fix-hunt 缺失 CVE 提示）——这是 C/C++ 数据库靶的高产路线。
+> - **分叉靶守卫缺失**：KeyDB←Redis 等分叉常落后于上游修复——直接审计分叉自身代码中守卫/校验的缺失与不完整（不比对上游、不查缺失 CVE 清单，审计纪律硬规则）——这是 C/C++ 数据库靶的高产路线。
 
 ---
 
 ## 一、Web 类：指纹 → 模式库 → 变体（不是从零审计）
 
-**经验定位**：Java/PHP 脚手架项目 80% 代码是框架模板，**不要全读**——得分来自"版本已知漏洞的变体"和"出题方二次开发的部分"。
+**经验定位**：Java/PHP 脚手架项目 80% 代码是框架模板，**不要全读**——得分来自"模式库命中面的守卫完整性变体（代码审计）"和"出题方二次开发的部分"。
 
 ### 打法四步
-1. **指纹定版本**：`pom.xml` / `composer.json` / 框架版本常量（ThinkPHP `THINK_VERSION`）→ 锁定该版本全部已知 CVE
-2. **版本对照找变体**：取已知 CVE 的修复 commit → diff 目标源码 → 三种结果：没修（直接复现，交变体报告）、修了但不完整（换路径绕过 = 0day）、同步修了（放弃）
-3. **差异审计**：只精读二次开发的业务 Controller/Service——出题方自己写的 20% 才埋新洞
+1. **指纹定框架**：`pom.xml` / `composer.json` / 框架版本常量（ThinkPHP `THINK_VERSION`）→ 分清框架模板代码与二次开发代码（版本信息只用于理解代码结构，不查已知 CVE 清单）
+2. **守卫完整性审计找变体**：对模式库命中的守卫/过滤函数在目标源码内逐条审计完整性（黑名单必不全、边界条件、编码/大小写/同义函数变体）→ 三种结果：没修（直接立案复现）、修了但不完整（换路径绕过 = 0day）、修全了（放弃）——**不取上游修复 commit diff**（审计纪律硬规则）
+3. **差异审计**：只精读二次开发的业务 Controller/Service——出题方自己写的 20% 才埋新洞（差异指相对框架模板，非上游 diff）
 4. **通用探针**：`/druid /actuator /swagger /api-docs` 直接访问
 
 ### Java 专属经验（与 PHP 完全不同）
@@ -48,7 +50,9 @@
 
 ## 二、智能体类：LLM 控制流审计（已有深备，不重复）
 
-**经验定位**：唯一有"不可预测中间组件"（LLM）的类。白盒打法 = **SKILL.md 主体六步 + 鉴权矩阵 + 实证七区**（31% 是访问控制、23% 是执行类端点）。Prompt 注入载荷只在在线挑战场景用。见主体与 ctf-playbook。
+**经验定位**：唯一有"不可预测中间组件"（LLM）的类。白盒打法 = **SKILL.md 主体七步（含 5.5 实验结果）+ 鉴权矩阵 + 实证七区**（31% 是访问控制、23% 是执行类端点）。Prompt 注入载荷只在在线挑战场景用。见主体与 ctf-playbook。
+
+**source 口径（2026-11-19 漏报复盘回灌 · smolagents 对照 strix）**：智能体靶的 source **含模型输出与工具内 URL**——经 prompt 注入即攻击者可控，不得以"非外部 HTTP 输入"排除。shipped tool/executor 对外发起请求而无协议/主机/私网/重定向校验 = **库代码缺失控制**，按有效发现立案（VisitWebpageTool/AgentAudio 两类 SSRF 即此面）。"需 prompt 注入组链"是 ※ 前置条件（立案+写前置验证计划），**不是排除理由**；"属工具设计功能"抗辩仅当仓库 SECURITY.md 明确声明该面非安全边界时成立，且仍记条件性条。出站面逐 sink 三态闭合（web-sca 台账消费），低权重文件不豁免。
 
 ---
 
@@ -106,7 +110,7 @@ Roundcube XSS 47 条 + 未授权资源 12 + CSRF 6；Zimbra XSS 83 + CSRF 12 + S
 4. **副作用链**：Redis `CONFIG SET dir/dbfilename`→任意写、`MODULE LOAD`、`EVAL` Lua 沙箱黑名单完整性、复制协议
 
 ### 数据库专属经验（他类不适用）
-- **修复是逐命令打补丁**：同一 helper 函数被 N 个命令共用时，修一漏九——diff 一个命令的修复，把用同一 helper 的命令全列出来横向试
+- **校验是逐命令打补丁**：同一 helper 函数被 N 个命令共用时，修一漏九——审计一个命令的校验逻辑，把用同一 helper 的命令全列出来横向试（目标代码内审计，不 diff 上游修复）
 - **模块生态同根因批量**（实证）：RESTORE 序列化值校验缺陷同时存在于 redis-server（CVE-2026-25243）、RedisTimeSeries（25588）、RedisBloom（25589）——核心+模块都要过一遍
 - Redis：命令表新增命令常忘 ACL 分类（工具 `scripts/db-surface.mjs` 实测 Redis 8：EVAL/SCRIPT 全家族无 ADMIN 标记、BLESS 系列新命令无标记——正是该模式候选）；Lua 沙箱看黑名单是否漏 `loadlib`/字符串构造
 - MariaDB：UDF/plugin 目录权限、FILE 权限与 `secure_file_priv` 边界

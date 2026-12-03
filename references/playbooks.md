@@ -117,8 +117,74 @@
 
 ---
 
+## PB-11 守卫-平台语义不对称（2026-11-18 回灌）
+
+**找什么**：路径守卫用 `path.relative(...).startsWith("..")` / 字符串前缀判定越界。
+**检测**：Node `path.win32/posix` 模拟三输入：同盘 `../../`、跨盘 `C:/…`、UNC `\\host\share`。
+**判定**：跨盘/UNC 时 relative 返回**绝对路径**（不以 .. 开头）⇒ 守卫失效（Windows）；Linux 语义有效=平台限定洞。
+**已知实例**：TiddlyWiki5 F-01（get-file.js:27）。
+**5 分钟验证**：`node -e` 三输入模拟（Tier2），再上靶读跨盘 canary（Tier3）。
+**同构预期**：一切跨平台文件服务守卫（含兄弟目录前缀混淆变体）。
+
+---
+
+## PB-12 黑名单漏 scheme（2026-11-18 回灌）
+
+**找什么**：富文本渲染过滤 on* 事件属性/危险标签，但**不过滤 URL scheme**。
+**检测**：grep 属性赋值函数（assignAttributes/setAttribute 链）看有无 javascript:/data: 检查；wikitext/HTML 裸 iframe/a 是否直渲染。
+**判定**：`<iframe src="javascript:…">` 继承父源执行 ⇒ 同源存储 XSS（绕过标签/事件/沙箱三重防护）。
+**已知实例**：TiddlyWiki5 F-03（widget.js:496-537）。
+**5 分钟验证**：PUT 含 javascript: iframe 的 tiddler → GET 渲染页 grep scheme 保留 → 浏览器像素。
+**同构预期**：一切 wiki/CMS/评论富文本管线。
+
+---
+
+## PB-13 守卫存于可写数据（2026-11-18 回灌）
+
+**找什么**：安全开关/白名单/沙箱配置存于**业务可写存储**（tiddler/DB 行/配置表）。
+**检测**：grep 守卫条件读配置（getTiddlerText/config get）→ 反查该键是否经写 API 可达。
+**判定**：写开关后重放基线（403→200 / 沙箱消失 / 路径映射生效）⇒ 写穿；守卫与数据同权=设计缺陷。
+**已知实例**：TiddlyWiki5 F-05（AllowAllExternalFilters/SyncSystemTiddlersFromServer）、F-06（FileSystemPaths）、F-03 附（DisableSandbox）。
+**5 分钟验证**：PUT 开关 tiddler → 重放被拦请求看闸门消失。
+**同构预期**：一切"配置即数据"系统（CMS/低代码/agent 平台）。
+
+---
+
+## PB-14 天花板证明卡（2026-11-18 回灌）
+
+**找什么**："应有 Critical 却打不出"的方向（即时 RCE/全量写）。
+**检测**：三查——① 模块/代码是否运行时定义（addTiddler vs boot）② 写包含边界（wikiPath 外能否落）③ shadow/核心覆盖检查（hop/只读）。
+**判定**：三查全挡 ⇒ 更高等级**结构性不可达**：立即停投，报告写天花板论证（防过claim 也防漏claim）；任一查放行 ⇒ 抬等级补实验。
+**已知实例**：TiddlyWiki5 F-04 重启天花板（High 封顶）。
+**5 分钟验证**：读三处检查代码各 1 分钟 + 结论落 notes。
+**同构预期**：一切插件/模块/模板系统。
+
+---
+
+## PB-15 shipped tool 出站面（2026-11-19 回灌 · smolagents 漏报）
+
+**找什么**：库/框架自带 tool、executor、UI 入口对外发起请求或对外暴露服务，而目标校验/鉴权缺失。
+**检测**：web-sca sink 台账逐条过（requests/httpx/aiohttp/axios 每命中）+ 入口矩阵（launch/app.run/serve/Gateway CMD 的 share/debug/auth/origin/host 默认值）；source 按"模型可控=攻击者可控"判。
+**判定**：无协议/主机/私网/重定向校验 = 缺失控制立案（※ 组链前置）；默认 share=True/debug=True/auth=None = 默认暴露立案；"设计功能"抗辩须 SECURITY.md 明文。
+**已知实例**：smolagents VisitWebpageTool SSRF（strix vuln-0001，我方 parked 漏）、AgentAudio SSRF（vuln-0007，sink 命中蒸发）、GradioUI 默认暴露（vuln-0006，窄镜头漏）。
+**5 分钟验证**：台账每条 sink 读调用点 1 分钟 + 入口默认值 grep。
+**同构预期**：一切 agent 框架/库自带工具与 UI（LangChain tools、Gradio/Streamlit 入口、Jupyter Gateway）。
+
+---
+
+## PB-16 parked 蒸发卡（2026-11-19 回灌 · 闭合纪律）
+
+**找什么**：notes/findings 里"待确认/待跟进/设计风险/parked"表行、以及 web-sca 标了但无人认领的 sink 命中。
+**检测**：coverage-check 消费 sink 台账 + parked 表；每行查三态（confirmed/dismissed 带守卫 file:line/open_proof_gap 缺什么证据）。
+**判定**：parked 无闭合 = 静默丢弃 = 漏报源；"需组链/属设计/低危"都不是终态，只是 ※ 前置或 cheap 专面理由。
+**已知实例**：smolagents findings.md:116 待确认节 6 行无闭合 → 对照 strix 5 条漏报；notes.md:33 指向不存在的"待确认节"（dangling 引用）。
+**5 分钟验证**：跑 coverage-check 看 sink/parked 缺口数；逐行补三态。
+**同构预期**：一切多轮审计/多 Agent 分诊的交接面（strix coverage gap 同源）。
+
+---
+
 ## 使用规程（每张卡）
 
-1. **新靶开局**：10 张卡过一轮（≤50 分钟），命中处记入 notes.md 并 `--playbook <key>` 标记
+1. **新靶开局**：16 张卡过一轮（≤80 分钟），命中处记入 notes.md 并 `--playbook <key>` 标记
 2. **单卡深挖**：命中后按卡内"5 分钟验证"出 PoC
 3. **赛后回灌**：新靶挖出的新模式 → 增补新卡（保持每卡 ≤15 行, 只写可复用的结构, 不写个案细节）
